@@ -66,6 +66,9 @@ func (l *Conn) SimpleBind(simpleBindRequest *SimpleBindRequest) (*SimpleBindResu
 	if simpleBindRequest.Password == "" && !simpleBindRequest.AllowEmptyPassword {
 		return nil, NewError(ErrorEmptyPassword, errors.New("ldap: empty password not allowed by the client"))
 	}
+	if l != nil && simpleBindRequest.Password != "" && l.getLinkState() == linkStateFailed {
+		return nil, NewError(LDAPResultConfidentialityRequired, errors.New("ldap: cannot send password over an insecure connection"))
+	}
 
 	msgCtx, err := l.doRequest(simpleBindRequest)
 	if err != nil {

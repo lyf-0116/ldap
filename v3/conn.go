@@ -93,14 +93,27 @@ const (
 	startTLS sendMessageFlags = 1 << iota
 )
 
+type linkState uint8
+
+const (
+	linkStatePlain linkState = iota
+	linkStateTLS
+	linkStateFailed
+)
+
 // Conn represents an LDAP Connection
 type Conn struct {
 	// requestTimeout is loaded atomically
 	// so we need to ensure 64-bit alignment on 32-bit platforms.
 	// https://github.com/go-ldap/ldap/pull/199
-	requestTimeout      int64
+	requestTimeout int64
+	// linkMutex guards conn, isTLS and linkState. StartTLS replaces conn
+	// while the reader and processMessages goroutines are still running, so
+	// all readers of conn must take a snapshot through networkConn.
+	linkMutex           sync.RWMutex
 	conn                net.Conn
 	isTLS               bool
+	linkState           linkState
 	closing             uint32
 	closeErr            atomic.Value
 	isStartingTLS       bool
@@ -110,6 +123,7 @@ type Conn struct {
 	chanMessage         chan *messagePacket
 	chanMessageID       chan int64
 	wgClose             sync.WaitGroup
+	wgReader            sync.WaitGroup
 	outstandingRequests uint
 	messageMutex        sync.Mutex
 
@@ -286,6 +300,10 @@ func DialURL(addr string, opts ...DialOpt) (*Conn, error) {
 
 // NewConn returns a new Conn using conn for network I/O.
 func NewConn(conn net.Conn, isTLS bool) *Conn {
+	state := linkStatePlain
+	if isTLS {
+		state = linkStateTLS
+	}
 	l := &Conn{
 		conn:            conn,
 		chanConfirm:     make(chan struct{}),
@@ -294,6 +312,7 @@ func NewConn(conn net.Conn, isTLS bool) *Conn {
 		messageContexts: map[int64]*messageContext{},
 		requestTimeout:  0,
 		isTLS:           isTLS,
+		linkState:       state,
 	}
 	l.wgClose.Add(1)
 	return l
@@ -305,8 +324,44 @@ func NewConn(conn net.Conn, isTLS bool) *Conn {
 //
 // See: https://github.com/go-ldap/ldap/issues/356
 func (l *Conn) Start() {
-	go l.reader()
+	l.startReader()
 	go l.processMessages()
+}
+
+func (l *Conn) startReader() {
+	l.wgReader.Add(1)
+	go func() {
+		defer l.wgReader.Done()
+		l.reader()
+	}()
+}
+
+func (l *Conn) networkConn() net.Conn {
+	if l == nil {
+		return nil
+	}
+	l.linkMutex.RLock()
+	defer l.linkMutex.RUnlock()
+	return l.conn
+}
+
+func (l *Conn) getLinkState() linkState {
+	if l == nil {
+		return linkStateFailed
+	}
+	l.linkMutex.RLock()
+	defer l.linkMutex.RUnlock()
+	return l.linkState
+}
+
+func (l *Conn) markLinkFailed() {
+	if l == nil {
+		return
+	}
+	l.linkMutex.Lock()
+	l.linkState = linkStateFailed
+	l.isTLS = false
+	l.linkMutex.Unlock()
 }
 
 // IsClosing returns whether or not we're currently closing.
@@ -344,7 +399,9 @@ func (l *Conn) Close() (err error) {
 		close(l.chanMessage)
 
 		l.Debug.Printf("Closing network connection")
-		err = l.conn.Close()
+		if conn := l.networkConn(); conn != nil {
+			err = conn.Close()
+		}
 		l.wgClose.Done()
 	}
 	l.wgClose.Wait()
@@ -387,10 +444,29 @@ func (l *Conn) setError(err error) {
 	l.err = err
 }
 
-// StartTLS sends the command to start a TLS session and then creates a new TLS Client
+// StartTLS sends the command to start a TLS session and then creates a new TLS Client.
+// If the upgrade fails, the connection is marked failed and closed so that
+// credentials from later requests cannot be sent over the unencrypted link.
 func (l *Conn) StartTLS(config *tls.Config) error {
-	if l.isTLS {
+	state := l.getLinkState()
+	if state == linkStateTLS {
 		return NewError(ErrorNetwork, errors.New("ldap: already encrypted"))
+	}
+	if state == linkStateFailed {
+		return NewError(ErrorNetwork, errors.New("ldap: connection is in failed state"))
+	}
+	if l.IsClosing() {
+		return NewError(ErrorNetwork, errors.New("ldap: connection closed"))
+	}
+
+	failStartTLS := func(err error) error {
+		l.markLinkFailed()
+		l.Close()
+		return err
+	}
+
+	if config == nil {
+		return failStartTLS(NewError(ErrorNetwork, errors.New("ldap: TLS configuration cannot be nil")))
 	}
 
 	packet := ber.Encode(ber.ClassUniversal, ber.TypeConstructed, ber.TagSequence, nil, "LDAP Request")
@@ -402,44 +478,72 @@ func (l *Conn) StartTLS(config *tls.Config) error {
 
 	msgCtx, err := l.sendMessageWithFlags(packet, startTLS)
 	if err != nil {
-		return err
+		return failStartTLS(err)
 	}
-	defer l.finishMessage(msgCtx)
+
+	finishedMessage := false
+	finishMessage := func() {
+		if finishedMessage {
+			return
+		}
+		finishedMessage = true
+		l.finishMessage(msgCtx)
+	}
+	defer finishMessage()
 
 	l.Debug.Printf("%d: waiting for response", msgCtx.id)
 
 	packetResponse, ok := <-msgCtx.responses
 	if !ok {
-		return NewError(ErrorNetwork, errors.New("ldap: response channel closed"))
+		return failStartTLS(NewError(ErrorNetwork, errors.New("ldap: response channel closed")))
 	}
 	packet, err = packetResponse.ReadPacket()
 	l.Debug.Printf("%d: got response %p", msgCtx.id, packet)
 	if err != nil {
-		return err
+		return failStartTLS(err)
 	}
 
 	if l.Debug {
 		if err := addLDAPDescriptions(packet); err != nil {
-			l.Close()
-			return err
+			return failStartTLS(err)
 		}
 		l.Debug.PrintPacket(packet)
 	}
 
 	if err := GetLDAPError(packet); err == nil {
-		conn := tls.Client(l.conn, config)
+		// The old reader stops after delivering the StartTLS response.
+		// Wait for it to exit so the TLS reader cannot race with it.
+		l.wgReader.Wait()
+
+		rawConn := l.networkConn()
+		if rawConn == nil {
+			return failStartTLS(NewError(ErrorNetwork, ErrNilConnection))
+		}
+		conn := tls.Client(rawConn, config)
 
 		if connErr := conn.Handshake(); connErr != nil {
-			l.Close()
-			return NewError(ErrorNetwork, fmt.Errorf("TLS handshake failed (%v)", connErr))
+			return failStartTLS(NewError(ErrorNetwork, fmt.Errorf("TLS handshake failed (%v)", connErr)))
 		}
 
-		l.isTLS = true
+		l.linkMutex.Lock()
+		if l.IsClosing() {
+			l.linkMutex.Unlock()
+			_ = conn.Close()
+			return NewError(ErrorNetwork, errors.New("ldap: connection closed"))
+		}
 		l.conn = conn
+		l.isTLS = true
+		l.linkState = linkStateTLS
+		l.linkMutex.Unlock()
+
+		// Clear the StartTLS exclusion before starting the replacement
+		// reader so it does not mistake its first response for the
+		// StartTLS response and stop.
+		finishMessage()
+		l.startReader()
 	} else {
-		return err
+		return failStartTLS(err)
 	}
-	go l.reader()
 
 	return nil
 }
@@ -448,7 +552,7 @@ func (l *Conn) StartTLS(config *tls.Config) error {
 // The return values are their zero values if StartTLS did
 // not succeed.
 func (l *Conn) TLSConnectionState() (state tls.ConnectionState, ok bool) {
-	tc, ok := l.conn.(*tls.Conn)
+	tc, ok := l.networkConn().(*tls.Conn)
 	if !ok {
 		return
 	}
@@ -462,6 +566,9 @@ func (l *Conn) sendMessage(packet *ber.Packet) (*messageContext, error) {
 func (l *Conn) sendMessageWithFlags(packet *ber.Packet, flags sendMessageFlags) (*messageContext, error) {
 	if l.IsClosing() {
 		return nil, NewError(ErrorNetwork, errors.New("ldap: connection closed"))
+	}
+	if l.getLinkState() == linkStateFailed {
+		return nil, NewError(ErrorNetwork, errors.New("ldap: connection is in failed state"))
 	}
 	messageID, err := packetInt64At(packet, 0)
 	if err != nil {
@@ -571,8 +678,20 @@ func (l *Conn) processMessages() {
 				// Add to message list and write to network
 				l.Debug.Printf("Sending message %d", message.MessageID)
 
+				if l.getLinkState() == linkStateFailed {
+					message.Context.sendResponse(&PacketResponse{Error: NewError(ErrorNetwork, errors.New("ldap: connection is in failed state"))}, time.Duration(l.getTimeout()))
+					close(message.Context.responses)
+					break
+				}
+
 				buf := message.Packet.Bytes()
-				_, err := l.conn.Write(buf)
+				conn := l.networkConn()
+				if conn == nil {
+					message.Context.sendResponse(&PacketResponse{Error: NewError(ErrorNetwork, ErrNilConnection)}, time.Duration(l.getTimeout()))
+					close(message.Context.responses)
+					break
+				}
+				_, err := conn.Write(buf)
 				if err != nil {
 					l.Debug.Printf("Error Sending Message: %s", err.Error())
 					message.Context.sendResponse(&PacketResponse{Error: fmt.Errorf("unable to send request: %s", err)}, time.Duration(l.getTimeout()))
@@ -647,7 +766,7 @@ func (l *Conn) reader() {
 		}
 	}()
 
-	bufConn := bufio.NewReader(l.conn)
+	bufConn := bufio.NewReader(l.networkConn())
 	for {
 		if cleanstop {
 			l.Debug.Printf("reader clean stopping (without closing the connection)")
